@@ -304,6 +304,22 @@ class Context:
             raise MUMPSError(self.mumps_instance.infog)
         return t2 - t1
 
+    def _on_host(self, setup, *args):
+        """Keep buffers on rank zero, but report setup failures to every rank."""
+        if self.comm is None or self.comm.size == 1:
+            return setup(*args)
+
+        result = error = None
+        if self.myid == 0:
+            try:
+                result = setup(*args)
+            except Exception as exc:  # noqa: BLE001 - peers must receive every failure
+                error = str(exc)
+        error = self.comm.bcast(error, root=0)
+        if error is not None:
+            raise ValueError(error)
+        return result
+
     def set_matrix(self, a, overwrite_a=False, symmetric=False):
         """Set the matrix to be used in the next analysis or factorization step.
 
@@ -334,13 +350,14 @@ class Context:
         dtype, row, col, data = _make_assembled_from_coo(a, overwrite_a)
         sym = 2 if symmetric else 0
         if self.dtype != dtype or self.mumps_instance is None:
-            self.analyzed = False
+            self.analyzed = self.factored = False
             self.mumps_instance = getattr(_mumps, dtype + "mumps")(
                 self.verbose, sym, self.comm
             )
             self.dtype = dtype
-        if self.myid == 0:
-            self.mumps_instance.set_assembled_matrix(a.shape[0], row, col, data)
+        self._on_host(
+            self.mumps_instance.set_assembled_matrix, a.shape[0], row, col, data
+        )
         if getattr(self, "n", None) != a.shape[0]:
             self.analyzed = False
         self.n = a.shape[0]
@@ -464,57 +481,45 @@ class Context:
         self.factored = self.mumps_instance.icntl[31] == 0
         self.factor_stats = FactorizationStatistics(self.mumps_instance, t)
 
-    def _solve_sparse(self, b):
-        if self.myid == 0:
-            b, is_vector = _coerce_sparse_rhs(b)
-            b = b.tocsc()
-            x = np.empty((b.shape[0], b.shape[1]), order="F", dtype=self.data.dtype)
+    def _prepare_sparse(self, b):
+        b, is_vector = _coerce_sparse_rhs(b)
+        b = b.tocsc()
+        x = np.empty((b.shape[0], b.shape[1]), order="F", dtype=self.data.dtype)
 
-            dtype, col_ptr, row_ind, data = _make_sparse_rhs_from_csc(
-                b, self.data.dtype
+        dtype, col_ptr, row_ind, data = _make_sparse_rhs_from_csc(b, self.data.dtype)
+
+        if b.shape[0] != self.n:
+            raise ValueError("Right hand side has wrong size")
+
+        if self.dtype != dtype:
+            raise ValueError(
+                "Data type of right hand side is not "
+                "compatible with the dtype of the "
+                "linear system"
+            )
+        self.mumps_instance.set_sparse_rhs(col_ptr, row_ind, data)
+        self.mumps_instance.set_dense_rhs(x)
+        self.mumps_instance.icntl[20] = 1
+        return x[:, 0] if is_vector else x
+
+    def _prepare_dense(self, b, overwrite_b=False):
+        dtype, b = prepare_for_fortran(
+            overwrite_b, b, np.zeros(1, dtype=self.data.dtype)
+        )[:2]
+
+        if b.shape[0] != self.n:
+            raise ValueError("Right hand side has wrong size")
+
+        if self.dtype != dtype:
+            raise ValueError(
+                "Data type of right hand side is not "
+                "compatible with the dtype of the "
+                "linear system"
             )
 
-            if b.shape[0] != self.n:
-                raise ValueError("Right hand side has wrong size")
-
-            if self.dtype != dtype:
-                raise ValueError(
-                    "Data type of right hand side is not "
-                    "compatible with the dtype of the "
-                    "linear system"
-                )
-            self.mumps_instance.set_sparse_rhs(col_ptr, row_ind, data)
-            self.mumps_instance.set_dense_rhs(x)
-            self.mumps_instance.icntl[20] = 1
-        self.mumps_instance.job = 3
-        self.call()
-        if self.myid == 0:
-            if is_vector:
-                return x[:, 0]
-            return x
-
-    def _solve_dense(self, b, overwrite_b=False):
-        if self.myid == 0:
-            dtype, b = prepare_for_fortran(
-                overwrite_b, b, np.zeros(1, dtype=self.data.dtype)
-            )[:2]
-
-            if b.shape[0] != self.n:
-                raise ValueError("Right hand side has wrong size")
-
-            if self.dtype != dtype:
-                raise ValueError(
-                    "Data type of right hand side is not "
-                    "compatible with the dtype of the "
-                    "linear system"
-                )
-
-            self.mumps_instance.set_dense_rhs(b)
-            self.mumps_instance.icntl[20] = 0  # in case sparse rhs was used before
-        self.mumps_instance.job = 3
-        self.call()
-        if self.myid == 0:
-            return b
+        self.mumps_instance.set_dense_rhs(b)
+        self.mumps_instance.icntl[20] = 0  # in case sparse rhs was used before
+        return b
 
     def solve(self, b, overwrite_b=False):
         """Solve a linear system after the LU factorization has previously
@@ -549,13 +554,12 @@ class Context:
             raise RuntimeError("Factorization must be done before solving!")
 
         if scipy.sparse.issparse(b):
-            sol = self._solve_sparse(b)
+            sol = self._on_host(self._prepare_sparse, b)
         else:
-            sol = self._solve_dense(b, overwrite_b)
-
-        # Return values only if we are on the main proc
-        if self.myid == 0:
-            return sol
+            sol = self._on_host(self._prepare_dense, b, overwrite_b)
+        self.mumps_instance.job = 3
+        self.call()
+        return sol
 
     def schur(
         self,

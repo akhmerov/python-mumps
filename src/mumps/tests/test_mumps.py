@@ -709,3 +709,23 @@ def test_mpi_low_level_default_comm_and_validation():
             solver.call()
 
     comm.Barrier()
+
+
+@pytest.mark.mpi
+def test_mpi_host_setup_errors():
+    from mpi4py import MPI
+
+    with Context(comm=MPI.COMM_WORLD) as ctx:
+        with pytest.raises(ValueError, match="positive n"):
+            ctx.set_matrix(sp.eye(0))
+
+        ctx.factor(sp.eye(2))
+        for rhs in (np.ones(3), sp.eye(3)):
+            with pytest.raises(ValueError, match="wrong size"):
+                ctx.solve(rhs)
+
+        result = ctx.solve(np.ones(2))
+        if ctx.myid == 0:
+            np.testing.assert_allclose(result, np.ones(2))
+        else:
+            assert result is None
