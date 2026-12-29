@@ -65,6 +65,20 @@ def sparse_diag(matrix, k, sigma, **kwargs):
     return sla.eigsh(matrix, k, sigma=sigma, OPinv=opinv, **kwargs)
 ```
 
+## Low-level buffer ownership
+
+Each low-level solver keeps its registered NumPy arrays alive until replacement
+or solver destruction. Parameter views such as `solver.icntl` use one-based
+indices. Accessing a view after the solver has been released raises
+`ReferenceError`. This lets MPI ranks release their solvers together even
+when one rank keeps a view.
+
+Use contiguous, aligned arrays and writable output buffers. Keep the matrix
+structure fixed between analysis and factorization. Do not resize registered
+arrays, change their layout, or modify them while MUMPS runs. The wrapper
+serializes individual calls and setters on one solver. Coordinate multi-step
+operations on a shared context yourself.
+
 ## Development
 
 ### Pixi

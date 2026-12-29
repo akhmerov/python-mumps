@@ -7,11 +7,15 @@
 # directory of this distribution and at
 # https://gitlab.kwant-project.org/kwant/python-mumps.
 
+import gc
+import weakref
+
 import pytest
 import numpy as np
 import scipy.sparse as sp
 import scipy.linalg as la
 
+from mumps import _mumps
 from mumps import Context, MUMPSError, schur_complement, nullspace, complex_to_real
 from ._test_utils import _Random
 
@@ -445,3 +449,263 @@ def test_mpi_subcomm_run(dtype):
             assert sol is None
 
     world.Barrier()
+
+
+@pytest.mark.parametrize("precision", "sdcz")
+def test_parameter_views(precision):
+    solver = getattr(_mumps, precision + "mumps")()
+    for name in ("icntl", "cntl", "info", "infog", "rinfo", "rinfog"):
+        view = getattr(solver, name)
+        for key in (-1, 0, len(view) + 1, 2**64):
+            with pytest.raises(IndexError):
+                view[key]
+            with pytest.raises(IndexError):
+                view[key] = 0
+        view[len(view)] = view[len(view)]
+    controls = solver.icntl
+    controls[np.int32(7)] = 2
+    assert solver.icntl[7] == 2
+    with pytest.raises(TypeError):
+        controls[7] = 1.5
+    with pytest.raises(OverflowError):
+        controls[7] = 2**40
+    del solver
+    gc.collect()
+    with pytest.raises(ReferenceError):
+        controls[7]
+    with pytest.raises(ReferenceError):
+        controls[7] = 2
+
+
+def _ints(*values):
+    return np.array(values, dtype=np.int32)
+
+
+def test_registered_buffers_live_until_replaced():
+    solver = _mumps.dmumps()
+    matrix = (_ints(1, 2), _ints(1, 2), np.array([2.0, 3.0]))
+    sparse = (_ints(1, 3), _ints(1, 2), np.array([4.0, 9.0]))
+    output = np.empty(2)
+    refs = [weakref.ref(a) for a in (*matrix, *sparse, output)]
+    solver.set_assembled_matrix(2, *matrix)
+    solver.set_sparse_rhs(*sparse)
+    solver.set_dense_rhs(output)
+    del matrix, sparse, output
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+    solver.icntl[20] = 1
+    solver.job = 6
+    solver.call()
+    assert solver.infog[1] >= 0
+    np.testing.assert_allclose(refs[-1](), [2, 3])
+    solver.set_dense_rhs(np.empty(2))
+    assert refs[-1]() is None
+    del solver
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+def test_invalid_matrix_buffers():
+    solver = _mumps.dmumps()
+    i = _ints(1, 2)
+    for indices in (i[:1], i[::-1], _ints(0, 1), _ints(1, 3)):
+        with pytest.raises(ValueError):
+            solver.set_assembled_matrix(2, indices, i, np.ones(2))
+    with pytest.raises(TypeError):
+        solver.set_assembled_matrix(2, None, i, np.ones(2))
+    solver.set_assembled_matrix(2, i, i, np.ones(2))
+    solver.job = 1
+    i[0] = 3
+    with pytest.raises(ValueError, match="indices"):
+        solver.call()
+
+
+def test_invalid_rhs_buffers():
+    solver = _mumps.dmumps()
+    solver.set_assembled_matrix(2, _ints(1, 2), _ints(1, 2), np.ones(2))
+    readonly = np.ones(2)
+    readonly.flags.writeable = False
+    unaligned = np.ndarray(2, buffer=bytearray(17), offset=1)
+    for rhs in (readonly, unaligned, np.ones(1), np.ones(4)[::2]):
+        with pytest.raises(ValueError):
+            solver.set_dense_rhs(rhs)
+    for ptr in (_ints(), _ints(0, 3), _ints(1, 2), _ints(1, 3, 2, 3)):
+        with pytest.raises(ValueError):
+            solver.set_sparse_rhs(ptr, _ints(1, 2), np.ones(2))
+    solver.set_sparse_rhs(_ints(1, 3), _ints(1, 2), np.ones(2))
+    rhs = np.empty((2, 2), order="F")
+    solver.set_dense_rhs(rhs)
+    solver.icntl[20] = 1
+    solver.job = 6
+    with pytest.raises(ValueError, match="sparse RHS"):
+        solver.call()
+    rhs.flags.writeable = False
+    with pytest.raises(ValueError, match="buffer"):
+        solver.call()
+
+
+def test_schur_buffers():
+    solver = _mumps.dmumps()
+    i = _ints(1, 2, 3)
+    solver.set_assembled_matrix(3, i, i, np.ones(3))
+    with pytest.raises(ValueError, match="distinct"):
+        solver.set_schur(np.empty((2, 2)), _ints(1, 1))
+    schur, variables, reduced = np.empty((2, 2)), _ints(1, 2), np.empty(2)
+    refs = [weakref.ref(a) for a in (schur, variables, reduced)]
+    solver.set_schur(schur, variables)
+    solver.set_schur_rhs(reduced)
+    del schur, variables, reduced
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+    solver.set_dense_rhs(np.ones((3, 2), order="F"))
+    solver.icntl[19] = solver.icntl[26] = 1
+    solver.job = 6
+    with pytest.raises(ValueError, match="Schur RHS"):
+        solver.call()
+
+
+def test_schur_rhs_switch():
+    ctx = Context()
+    ctx.set_matrix(sp.eye(4))
+    with pytest.raises(ValueError):
+        ctx.schur([2**32])
+    ctx.schur([0, 1])
+    ctx.solve_schur(sp.csc_array(np.ones((4, 2))))
+    b = np.arange(4.0)
+    b.flags.writeable = False
+    np.testing.assert_allclose(ctx.solve_schur(b, overwrite_b=True), b)
+
+
+@pytest.mark.mpi
+def test_mpi_parameter_view_lifetime():
+    from mpi4py import MPI
+
+    with Context(comm=MPI.COMM_WORLD) as ctx:
+        ctx.set_matrix(sp.eye(2))
+        if ctx.myid == 0:
+            controls = ctx.mumps_instance.icntl
+    if ctx.myid == 0:
+        with pytest.raises(ReferenceError):
+            controls[7]
+    MPI.COMM_WORLD.Barrier()
+
+
+def test_layout_change_requires_reanalysis_and_refactor():
+    solver = _mumps.dmumps()
+    i2 = _ints(1, 2)
+    solver.set_assembled_matrix(2, i2, i2, np.ones(2))
+    solver.job = 1
+    solver.call()
+    i4 = _ints(1, 2, 3, 4)
+    solver.set_assembled_matrix(4, i4, i4, np.ones(4))
+    solver.job = 2
+    with pytest.raises(ValueError, match="analysis"):
+        solver.call()
+
+    solver.job = 4
+    solver.call()
+    solver.set_assembled_matrix(2, i2, i2, np.ones(2))
+    solver.set_dense_rhs(np.ones(2))
+    solver.job = 3
+    with pytest.raises(ValueError, match="factorization"):
+        solver.call()
+
+    ctx = Context()
+    ctx.analyze(sp.eye(2))
+    with pytest.raises(ValueError, match="analysis"):
+        ctx.factor(sp.eye(4), reuse_analysis=True)
+
+    schur_solver = _mumps.dmumps()
+    schur_solver.set_assembled_matrix(4, i4, i4, np.ones(4))
+    schur_solver.set_schur(np.empty((3, 3)), _ints(1, 2, 3))
+    schur_solver.icntl[19] = 1
+    schur_solver.job = 1
+    schur_solver.call()
+    schur_solver.set_schur(np.empty((2, 2)), _ints(1, 2))
+    schur_solver.job = 2
+    with pytest.raises(ValueError, match="analysis"):
+        schur_solver.call()
+
+    schur_solver.job = 4
+    schur_solver.call()
+    schur_solver.set_schur(np.empty((1, 1)), _ints(1))
+    schur_solver.set_dense_rhs(np.ones(4))
+    schur_solver.set_schur_rhs(np.empty(1))
+    schur_solver.icntl[26] = 1
+    schur_solver.job = 3
+    with pytest.raises(ValueError, match="factorization"):
+        schur_solver.call()
+
+
+def test_selected_inverse_requires_writable_sparse_rhs():
+    solver = _mumps.dmumps()
+    i = _ints(1, 2)
+    solver.set_assembled_matrix(2, i, i, np.array([2.0, 4.0]))
+    solver.job = 4
+    solver.call()
+
+    ptr = _ints(1, 2, 3)
+    ind = _ints(1, 2)
+    readonly = np.zeros(2)
+    readonly.flags.writeable = False
+    solver.set_sparse_rhs(ptr, ind, readonly)
+    solver.set_dense_rhs(np.empty((2, 2), order="F"))
+    solver.icntl[20] = 1
+    solver.icntl[30] = 1
+    solver.job = 3
+    with pytest.raises(ValueError, match="writable"):
+        solver.call()
+    np.testing.assert_array_equal(readonly, [0.0, 0.0])
+
+    writable = np.zeros(2)
+    solver.set_sparse_rhs(ptr, ind, writable)
+    solver.call()
+    assert solver.infog[1] >= 0
+    np.testing.assert_allclose(writable, [0.5, 0.25])
+
+
+def test_setter_order_and_stale_unused_buffers():
+    solver = _mumps.dmumps()
+    solver.set_sparse_rhs(_ints(1, 3), _ints(1, 2), np.array([4.0, 9.0]))
+    solver.set_schur(np.empty((2, 2)), _ints(1, 2))
+    solver.set_assembled_matrix(2, _ints(1, 2), _ints(1, 2), np.array([2.0, 3.0]))
+    out = np.empty(2)
+    solver.set_dense_rhs(out)
+    solver.icntl[20] = 1
+    solver.job = 6
+    solver.call()
+    np.testing.assert_allclose(out, [2.0, 3.0])
+
+    ctx = Context()
+    ctx.factor(sp.eye(3))
+    sol = ctx.solve(np.ones(3))
+    sol.flags.writeable = False
+    ctx.factor(2 * sp.eye(3))
+    np.testing.assert_allclose(ctx.solve(np.full(3, 2.0)), np.ones(3))
+
+
+@pytest.mark.mpi
+def test_mpi_low_level_default_comm_and_validation():
+    from mpi4py import MPI
+
+    comm = MPI.COMM_WORLD
+    solver = _mumps.dmumps()
+    if comm.rank == 0:
+        i = _ints(1, 2)
+        solver.set_assembled_matrix(2, i, i, np.array([2.0, 4.0]))
+    solver.job = 4
+    solver.call()
+    assert solver.infog[1] >= 0
+
+    # Rank-0 validation failure raises on all ranks without deadlocking.
+    solver.job = 3
+    with pytest.raises(ValueError, match="dense"):
+        solver.call()
+
+    # Mismatched job across ranks raises on all ranks without deadlocking.
+    if comm.size > 1:
+        solver.job = 1 if comm.rank == 0 else 2
+        with pytest.raises(ValueError, match="same MUMPS job"):
+            solver.call()
+
+    comm.Barrier()

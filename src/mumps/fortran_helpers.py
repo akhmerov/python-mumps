@@ -67,24 +67,12 @@ def prepare_for_fortran(overwrite, *args):
     for npmat, ovwrt in mats:
         # Now make sure that the array is contiguous, and copy if necessary.
         if npmat is not None:
-            if npmat.ndim == 2:
-                if not npmat.flags["F_CONTIGUOUS"]:
-                    npmat = np.asfortranarray(npmat, dtype=dtype)
-                elif npmat.dtype != dtype:
-                    npmat = npmat.astype(dtype)
-                elif not ovwrt:
-                    # ugly here: copy makes always C-array, no way to tell it
-                    # to make a Fortran array.
-                    npmat = np.asfortranarray(npmat.copy())
-            elif npmat.ndim == 1:
-                if not npmat.flags["C_CONTIGUOUS"]:
-                    npmat = np.ascontiguousarray(npmat, dtype=dtype)
-                elif npmat.dtype != dtype:
-                    npmat = npmat.astype(dtype)
-                elif not ovwrt:
-                    npmat = np.asfortranarray(npmat.copy())
-            else:
+            if npmat.ndim not in (1, 2):
                 raise ValueError("Dimensionality of array is not 1 or 2")
+            if ovwrt:
+                npmat = np.require(npmat, dtype=dtype, requirements=["F", "A", "W"])
+            else:
+                npmat = npmat.astype(dtype, order="F", copy=True)
 
         ret.append(npmat)
 

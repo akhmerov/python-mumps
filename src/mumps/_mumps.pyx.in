@@ -18,16 +18,14 @@ need finer control that that provided by the 'mumps' interface.
 
 cimport numpy as np
 import numpy as np
+import sys
+from operator import index
+from threading import RLock
+from weakref import ref
+from libc.limits cimport INT_MAX
+from libc.stdint cimport uintptr_t
 from mumps cimport _mumps as mumps
-from mumps.fortran_helpers import assert_fortran_matvec, assert_fortran_mat
-
-from cpython.pythread cimport (
-    PyThread_type_lock,
-    PyThread_allocate_lock,
-    PyThread_acquire_lock,
-    PyThread_release_lock,
-    PyThread_free_lock
-)
+from mumps.fortran_helpers import assert_fortran_matvec
 
 int_dtype = np.int32
 
@@ -41,66 +39,115 @@ DMUMPS_COMPLEX_NP = np.float64
 CMUMPS_COMPLEX_NP = np.complex64
 ZMUMPS_COMPLEX_NP = np.complex128
 
-# Proxy classes for Python access to the control and info parameters of MUMPS
 
-cdef class mumps_int_array:
-    cdef mumps.MUMPS_INT *array
+cdef class _ParameterArray:
+    """Pin the solver during access without prolonging collective MPI cleanup."""
+    cdef object owner, lock
+    cdef Py_ssize_t size
 
-    def __init__(self):
-        self.array = NULL
+    def __len__(self):
+        return self.size
 
-    def __getitem__(self, key):
-        return self.array[key - 1]
+    cdef Py_ssize_t offset(self, key) except -1:
+        key = index(key)
+        if not 1 <= key <= len(self):
+            raise IndexError("MUMPS parameter index out of range")
+        return key - 1
 
-    def __setitem__(self, key, value):
-        self.array[key - 1] = value
 
-
-# workaround for the fact that cython cannot pass pointers to an __init__()
-cdef make_mumps_int_array(mumps.MUMPS_INT *array):
-    wrapper = mumps_int_array()
-    wrapper.array = array
-    return wrapper
-
-{{for p in 'SDCZ'}}
-
-cdef class {{p.lower()}}mumps_real_array:
-    cdef mumps.{{p}}MUMPS_REAL *array
-
-    def __init__(self):
-        self.array = NULL
+{{for name, typ in [('Integer', 'mumps.MUMPS_INT'), ('Single', 'float'), ('Double', 'double')]}}
+cdef class _{{name}}Array(_ParameterArray):
+    cdef {{typ}} *values
 
     def __getitem__(self, key):
-        return self.array[key - 1]
+        cdef Py_ssize_t offset = self.offset(key)
+        owner = self.owner()
+        if owner is None:
+            raise ReferenceError("The MUMPS solver has been released")
+        with self.lock:
+            return self.values[offset]
 
     def __setitem__(self, key, value):
-        self.array[key - 1] = value
-
-
-cdef make_{{p.lower()}}mumps_real_array(mumps.{{p}}MUMPS_REAL *array):
-    wrapper = {{p.lower()}}mumps_real_array()
-    wrapper.array = array
-    return wrapper
+        cdef Py_ssize_t offset = self.offset(key)
+        owner = self.owner()
+        if owner is None:
+            raise ReferenceError("The MUMPS solver has been released")
+        with self.lock:
+            self.values[offset] = {{"index(value)" if name == "Integer" else "value"}}
 
 {{endfor}}
-#############################################################
+
+
+cdef class _Buffer:
+    """Keep the array alive and detect changes that invalidate its C pointer."""
+    cdef readonly np.ndarray array
+    cdef uintptr_t address
+    cdef object shape, strides, dtype
+    cdef bint output
+
+    def __cinit__(self, np.ndarray array not None, bint output=False):
+        if not array.flags.aligned or not (
+                array.flags.c_contiguous or array.flags.f_contiguous):
+            raise ValueError("MUMPS requires aligned contiguous arrays")
+        if output and not array.flags.writeable:
+            raise ValueError("MUMPS output must be writable")
+        for k in range(array.ndim):
+            if array.shape[k] > INT_MAX:
+                raise OverflowError("Array dimension exceeds MUMPS_INT")
+        self.array = array
+        self.address = <uintptr_t>array.data
+        self.shape = (<object>array).shape
+        self.strides = (<object>array).strides
+        self.dtype = array.dtype
+        self.output = output
+
+    cdef void check(self) except *:
+        if (<uintptr_t>self.array.data != self.address
+                or (<object>self.array).shape != self.shape
+                or (<object>self.array).strides != self.strides
+                or self.array.dtype != self.dtype
+                or (self.output and not self.array.flags.writeable)):
+            raise ValueError("A registered MUMPS buffer was modified")
+
+
+cdef void _indices(const int[::1] values, int n) except *:
+    cdef Py_ssize_t k
+    for k in range(values.shape[0]):
+        if values[k] < 1 or values[k] > n:
+            raise ValueError("MUMPS indices must lie between 1 and n")
+
+
+cdef void _columns(const int[::1] ptr, Py_ssize_t nnz) except *:
+    cdef Py_ssize_t k
+    if ptr.shape[0] < 2 or ptr[0] != 1 or ptr[ptr.shape[0]-1] != nnz + 1:
+        raise ValueError("Invalid sparse RHS column pointers")
+    for k in range(1, ptr.shape[0]):
+        if ptr[k] < ptr[k-1]:
+            raise ValueError("Sparse RHS column pointers must be nondecreasing")
+
 
 {{for p in 'SDCZ'}}
 
 cdef class {{p.lower()}}mumps:
     cdef mumps.{{p}}MUMPS_STRUC_C params
-
-    cdef public mumps_int_array icntl
-    cdef public {{p.lower()}}mumps_real_array cntl
-    cdef public mumps_int_array info
-    cdef public mumps_int_array infog
-    cdef public {{p.lower()}}mumps_real_array rinfo
-    cdef public {{p.lower()}}mumps_real_array rinfog
-
-    cdef PyThread_type_lock lock
+    cdef object __weakref__
+    cdef object lock, comm
+    cdef dict buffers
+    cdef tuple analyzed, factored
+    cdef bint initialized
 
     def __cinit__(self, verbose=False, sym=0, comm=None):
-        self.lock = PyThread_allocate_lock()
+        self.lock = RLock()
+        self.buffers = {}
+        mpi = sys.modules.get("mpi4py.MPI")
+        if mpi is not None and mpi.Is_finalized():
+            raise RuntimeError("MPI has already been finalized")
+        if comm is None:
+            if mpi is not None and mpi.Is_initialized():
+                comm = mpi.COMM_WORLD
+        elif mpi is not None and comm == mpi.COMM_NULL:
+            raise ValueError("MPI communicator cannot be COMM_NULL")
+        self.comm = comm
 
         self.params.job = -1
         self.params.sym = sym
@@ -113,13 +160,20 @@ cdef class {{p.lower()}}mumps:
         with nogil:
             mumps.{{p.lower()}}mumps_c(&self.params)
 
-        self.icntl = make_mumps_int_array(self.params.icntl)
-        self.cntl = make_{{p.lower()}}mumps_real_array(self.params.cntl)
-        self.info = make_mumps_int_array(self.params.info)
-        self.infog = make_mumps_int_array(self.params.infog)
-        self.rinfo = make_{{p.lower()}}mumps_real_array(self.params.rinfo)
-        self.rinfog = make_{{p.lower()}}mumps_real_array(self.params.rinfog)
+        self.initialized = True
 
+    {{for field, typ, name in [('icntl', 'MUMPS_INT', 'Integer'), ('cntl', p+'MUMPS_REAL', 'Single' if p in 'SC' else 'Double'), ('info', 'MUMPS_INT', 'Integer'), ('infog', 'MUMPS_INT', 'Integer'), ('rinfo', p+'MUMPS_REAL', 'Single' if p in 'SC' else 'Double'), ('rinfog', p+'MUMPS_REAL', 'Single' if p in 'SC' else 'Double')]}}
+    @property
+    def {{field}}(self):
+        cdef _{{name}}Array view = _{{name}}Array()
+        cdef Py_ssize_t size = sizeof(self.params.{{field}}) // sizeof(mumps.{{typ}})
+        view.owner = ref(self)
+        view.lock = self.lock
+        view.size = size
+        view.values = self.params.{{field}}
+        return view
+
+    {{endfor}}
     def __init__(self, verbose=False, sym=0, comm=None):
         # no diagnostic output (MUMPS is very verbose normally)
         if not verbose:
@@ -127,93 +181,204 @@ cdef class {{p.lower()}}mumps:
             self.icntl[3] = 0
 
     def __dealloc__(self):
-        if self.lock:  # guard to ensure __dealloc__ operations are not called multiple times
+        if self.initialized:
+            mpi = sys.modules.get("mpi4py.MPI")
+            if mpi is not None and (
+                mpi.Is_finalized()
+                or (self.comm is not None and self.comm == mpi.COMM_NULL)
+            ):
+                return
             self.params.job = -2
             with nogil:
                 mumps.{{p.lower()}}mumps_c(&self.params)
-            PyThread_free_lock(self.lock)
-            self.lock = NULL
 
     def call(self):
-        with nogil:
-            PyThread_acquire_lock(self.lock, 1)
-            mumps.{{p.lower()}}mumps_c(&self.params)
-            PyThread_release_lock(self.lock)
+        with self.lock:
+            job = self.params.job
+            # Only the host registers centralized buffers. All ranks must
+            # agree to enter the native collective, even on validation errors.
+            layout = None
+            if self.comm is None or self.comm.size == 1:
+                layout = self._validate()
+            else:
+                error = None
+                if self.comm.rank == 0:
+                    try:
+                        layout = self._validate()
+                    except Exception as exc:
+                        error = str(exc)
+                elif job in (-1, -2):
+                    error = "Set a job before calling MUMPS"
+                results = self.comm.allgather((job, error))
+                first = next((msg for _, msg in results if msg is not None), None)
+                if first is not None:
+                    raise ValueError(first)
+                if any(rank_job != job for rank_job, _ in results):
+                    raise ValueError("All MPI ranks must set the same MUMPS job")
 
-    def _set_job(self, value):
-        self.params.job = value
+            if job in (1, 4, 6):
+                self.analyzed = None
+            if job in (1, 2, 4, 5, 6):
+                self.factored = None
+            with nogil:
+                mumps.{{p.lower()}}mumps_c(&self.params)
+            if self.params.infog[0] >= 0:
+                if job in (1, 4, 6):
+                    self.analyzed = layout
+                if job in (2, 4, 5, 6):
+                    self.factored = layout
+
+    cdef tuple _checked(self, str name):
+        cdef _Buffer buffer
+        group = self.buffers.get(name)
+        if group is None:
+            raise ValueError(f"Missing MUMPS {name} buffer")
+        for buffer in group:
+            buffer.check()
+        return group
+
+    cdef tuple _validate(self):
+        job = self.params.job
+        if job in (-1, -2):
+            raise ValueError("Set a job before calling MUMPS")
+        # MUMPS retains these dimensions internally across jobs.
+        mode = self.params.icntl[18]
+        layout = (self.params.n, mode, self.params.size_schur if mode else 0)
+        if job in (2, 5) and layout != self.analyzed:
+            raise ValueError("Matrix or Schur dimensions require a new analysis")
+        if job == 3 and layout != self.factored:
+            raise ValueError("Matrix or Schur dimensions require a new factorization")
+        matrix = self._checked("matrix")
+        # Iterative refinement can also access the matrix during a solve.
+        _indices(matrix[0].array, self.params.n)
+        _indices(matrix[1].array, self.params.n)
+        # The C struct uses zero-based offsets for the Fortran ICNTL array.
+        if self.params.icntl[18]:
+            variables = self._checked("schur")[1].array
+            _indices(variables, self.params.n)
+            if np.unique(variables).size != variables.size:
+                raise ValueError("Schur indices must be distinct")
+        if self.params.job not in (3, 5, 6):
+            return layout
+        self._checked("dense")
+        if self.params.lrhs < self.params.n:
+            raise ValueError("Missing or undersized dense RHS")
+        if self.params.icntl[19] in (1, 2, 3) or self.params.icntl[29]:
+            sparse = self._checked("sparse")
+            if self.params.icntl[29] and not sparse[2].array.flags.writeable:
+                raise ValueError("Selected inverse output must be writable")
+            if len(sparse[0].array) != self.params.nrhs + 1:
+                raise ValueError("Missing or incompatible sparse RHS")
+            _columns(sparse[0].array, self.params.nz_rhs)
+            _indices(sparse[1].array, self.params.n)
+        if self.params.icntl[25] in (1, 2):
+            reduced = self._checked("reduced")
+            if (not mode or self.params.lredrhs < self.params.size_schur
+                    or reduced[0].array.size < self.params.lredrhs * <Py_ssize_t>self.params.nrhs):
+                raise ValueError("Missing or undersized Schur RHS")
+
+        return layout
+
+    def _set_job(self, mumps.MUMPS_INT value):
+        if value in (-1, -2):
+            raise ValueError("MUMPS initialization and termination are automatic")
+        with self.lock:
+            self.params.job = value
 
     def _get_job(self):
-        return self.params.job
+        with self.lock:
+            return self.params.job
 
     job = property(_get_job, _set_job)
 
     @property
     def sym(self):
-        return self.params.sym
+        with self.lock:
+            return self.params.sym
 
     def set_assembled_matrix(self,
                              mumps.MUMPS_INT N,
-                             np.ndarray[mumps.MUMPS_INT, ndim=1] i,
-                             np.ndarray[mumps.MUMPS_INT, ndim=1] j,
-                             np.ndarray[{{p}}MUMPS_COMPLEX_NPT, ndim=1] a):
-        self.params.n = N
-        self.params.nz = a.shape[0]
-        self.params.irn = <mumps.MUMPS_INT *>i.data
-        self.params.jcn = <mumps.MUMPS_INT *>j.data
-        self.params.a = <mumps.{{p}}MUMPS_COMPLEX *>a.data
+                             np.ndarray[mumps.MUMPS_INT, ndim=1] i not None,
+                             np.ndarray[mumps.MUMPS_INT, ndim=1] j not None,
+                             np.ndarray[{{p}}MUMPS_COMPLEX_NPT, ndim=1] a not None):
+        with self.lock:
+            if N <= 0 or i.shape[0] != a.shape[0] or j.shape[0] != a.shape[0]:
+                raise ValueError("Expected positive n and equal COO array lengths")
+            buffers = _Buffer(i), _Buffer(j), _Buffer(a)
+            _indices(i, N)
+            _indices(j, N)
+            self.buffers["matrix"] = buffers
+            self.params.n = N
+            self.params.nz = a.shape[0]
+            self.params.irn = <mumps.MUMPS_INT *>i.data
+            self.params.jcn = <mumps.MUMPS_INT *>j.data
+            self.params.a = <mumps.{{p}}MUMPS_COMPLEX *>a.data
 
-    def set_dense_rhs(self, np.ndarray rhs):
+    def set_dense_rhs(self, np.ndarray rhs not None):
+        with self.lock:
+            assert_fortran_matvec(rhs)
 
-        assert_fortran_matvec(rhs)
+            if rhs.dtype != {{p}}MUMPS_COMPLEX_NP:
+                raise ValueError("numpy array must be of dtype {}".format({{p}}MUMPS_COMPLEX_NP))
 
-        if rhs.dtype != {{p}}MUMPS_COMPLEX_NP:
-            raise ValueError("numpy array must be of dtype {}".format({{p}}MUMPS_COMPLEX_NP))
-
-        if rhs.ndim == 1:
-            self.params.nrhs = 1
-        else:
-            self.params.nrhs = rhs.shape[1]
-        self.params.lrhs = rhs.shape[0]
-        self.params.rhs = <mumps.{{p}}MUMPS_COMPLEX *>rhs.data
+            if rhs.shape[0] < self.params.n or (rhs.ndim == 2 and not rhs.shape[1]):
+                raise ValueError("Invalid dense RHS shape")
+            self.buffers["dense"] = (_Buffer(rhs, True),)
+            if rhs.ndim == 1:
+                self.params.nrhs = 1
+            else:
+                self.params.nrhs = rhs.shape[1]
+            self.params.lrhs = rhs.shape[0]
+            self.params.rhs = <mumps.{{p}}MUMPS_COMPLEX *>rhs.data
 
     def set_sparse_rhs(self,
-                       np.ndarray[mumps.MUMPS_INT, ndim=1] col_ptr,
-                       np.ndarray[mumps.MUMPS_INT, ndim=1] row_ind,
-                       np.ndarray[{{p}}MUMPS_COMPLEX_NPT, ndim=1] data):
+                       np.ndarray[mumps.MUMPS_INT, ndim=1] col_ptr not None,
+                       np.ndarray[mumps.MUMPS_INT, ndim=1] row_ind not None,
+                       np.ndarray[{{p}}MUMPS_COMPLEX_NPT, ndim=1] data not None):
+        with self.lock:
+            if row_ind.shape[0] != data.shape[0]:
+                raise ValueError("Number of entries in row index and value "
+                                 "array differ!")
 
-        if row_ind.shape[0] != data.shape[0]:
-            raise ValueError("Number of entries in row index and value "
-                             "array differ!")
-
-        self.params.nz_rhs = data.shape[0]
-        self.params.nrhs = col_ptr.shape[0] - 1
-        self.params.rhs_sparse = <mumps.{{p}}MUMPS_COMPLEX *>data.data
-        self.params.irhs_sparse = <mumps.MUMPS_INT *>row_ind.data
-        self.params.irhs_ptr = <mumps.MUMPS_INT *>col_ptr.data
+            buffers = _Buffer(col_ptr), _Buffer(row_ind), _Buffer(data)
+            _columns(col_ptr, data.shape[0])
+            _indices(row_ind, self.params.n or INT_MAX)
+            self.buffers["sparse"] = buffers
+            self.params.nz_rhs = data.shape[0]
+            self.params.rhs_sparse = <mumps.{{p}}MUMPS_COMPLEX *>data.data
+            self.params.irhs_sparse = <mumps.MUMPS_INT *>row_ind.data
+            self.params.irhs_ptr = <mumps.MUMPS_INT *>col_ptr.data
 
     def set_schur(self,
-                  np.ndarray[{{p}}MUMPS_COMPLEX_NPT, ndim=2, mode='c'] schur,
-                  np.ndarray[mumps.MUMPS_INT, ndim=1] schur_vars):
+                  np.ndarray[{{p}}MUMPS_COMPLEX_NPT, ndim=2, mode='c'] schur not None,
+                  np.ndarray[mumps.MUMPS_INT, ndim=1] schur_vars not None):
+        with self.lock:
+            if schur.shape[0] != schur.shape[1]:
+                raise ValueError("Schur matrix must be squared!")
+            if schur.shape[0] != schur_vars.shape[0]:
+                raise ValueError("Number of Schur variables must agree "
+                                 "with Schur complement size!")
 
-        if schur.shape[0] != schur.shape[1]:
-            raise ValueError("Schur matrix must be squared!")
-        if schur.shape[0] != schur_vars.shape[0]:
-            raise ValueError("Number of Schur variables must agree "
-                             "with Schur complement size!")
+            buffers = _Buffer(schur, True), _Buffer(schur_vars)
+            _indices(schur_vars, self.params.n or INT_MAX)
+            if not schur_vars.size or np.unique(schur_vars).size != schur_vars.size:
+                raise ValueError("Expected nonempty, distinct Schur indices")
+            self.buffers["schur"] = buffers
+            self.params.size_schur = schur.shape[0]
+            self.params.schur = <mumps.{{p}}MUMPS_COMPLEX *>schur.data
+            self.params.listvar_schur = <mumps.MUMPS_INT *>schur_vars.data
 
-        self.params.size_schur = schur.shape[0]
-        self.params.schur = <mumps.{{p}}MUMPS_COMPLEX *>schur.data
-        self.params.listvar_schur = <mumps.MUMPS_INT *>schur_vars.data
+    def set_schur_rhs(self, np.ndarray rhs not None):
+        with self.lock:
+            assert_fortran_matvec(rhs)
 
-    def set_schur_rhs(self, np.ndarray rhs):
+            if rhs.dtype != {{p}}MUMPS_COMPLEX_NP:
+                raise ValueError("numpy array must be of dtype {}".format({{p}}MUMPS_COMPLEX_NP))
 
-        assert_fortran_matvec(rhs)
-
-        if rhs.dtype != {{p}}MUMPS_COMPLEX_NP:
-            raise ValueError("numpy array must be of dtype {}".format({{p}}MUMPS_COMPLEX_NP))
-
-        self.params.lredrhs = rhs.shape[0]
-        self.params.redrhs = <mumps.{{p}}MUMPS_COMPLEX *>rhs.data
+            if rhs.shape[0] < self.params.size_schur:
+                raise ValueError("Invalid Schur RHS shape")
+            self.buffers["reduced"] = (_Buffer(rhs, True),)
+            self.params.lredrhs = rhs.shape[0]
+            self.params.redrhs = <mumps.{{p}}MUMPS_COMPLEX *>rhs.data
 
 {{endfor}}

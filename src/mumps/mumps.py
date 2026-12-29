@@ -333,19 +333,21 @@ class Context:
 
         dtype, row, col, data = _make_assembled_from_coo(a, overwrite_a)
         sym = 2 if symmetric else 0
-        if self.dtype != dtype:
+        if self.dtype != dtype or self.mumps_instance is None:
+            self.analyzed = False
             self.mumps_instance = getattr(_mumps, dtype + "mumps")(
                 self.verbose, sym, self.comm
             )
             self.dtype = dtype
-        # Note: We store the matrix data to avoid garbage collection.
-        # See https://gitlab.kwant-project.org/kwant/python-mumps/-/issues/13
         if self.myid == 0:
-            self.n = a.shape[0]
+            self.mumps_instance.set_assembled_matrix(a.shape[0], row, col, data)
+        if getattr(self, "n", None) != a.shape[0]:
+            self.analyzed = False
+        self.n = a.shape[0]
+        if self.myid == 0:
             self.row = row
             self.col = col
             self.data = data
-            self.mumps_instance.set_assembled_matrix(a.shape[0], row, col, data)
         self.factored = False
 
     def analyze(self, a=None, ordering="auto", overwrite_a=False):
@@ -433,10 +435,10 @@ class Context:
             whether the data in a may be overwritten, which can lead to a small
             performance gain. Default is False.
         """
-        if reuse_analysis and not self.analyzed:
-            raise ValueError("Missing analysis although reuse_analysis=True.")
         if a is not None:
             self.set_matrix(a, overwrite_a)
+        if reuse_analysis and not self.analyzed:
+            raise ValueError("Missing analysis although reuse_analysis=True.")
         if not reuse_analysis:
             self.analyze(ordering=ordering, overwrite_a=overwrite_a)
 
@@ -606,13 +608,21 @@ class Context:
         indices = np.asanyarray(indices)
         if indices.ndim != 1:
             raise ValueError("Schur indices must be specified in a 1d array!")
-        self.schur_indices = indices = _makemumps_index_array(indices)
-        self.schur_complement = np.empty(
+        if (
+            not indices.size
+            or indices.dtype.kind not in "iu"
+            or (indices.min() < 0 or indices.max() >= self.n)
+        ):
+            raise ValueError("Schur indices must be integers in [0, n)")
+        indices = _makemumps_index_array(indices)
+        complement = np.empty(
             (indices.size, indices.size), order="C", dtype=self.data.dtype
         )
 
+        self.mumps_instance.set_schur(complement, indices)
+        self.schur_indices = indices
+        self.schur_complement = complement
         self.mumps_instance.icntl[19] = 1
-        self.mumps_instance.set_schur(self.schur_complement, indices)
 
         self.mumps_instance.icntl[31] = 1 if discard_factors else 0
 
@@ -686,6 +696,7 @@ class Context:
                 :2
             ]
             self.mumps_instance.set_dense_rhs(b)
+            self.mumps_instance.icntl[20] = 0
             self.schur_x = b
 
         if self.dtype != b_dtype:
