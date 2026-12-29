@@ -79,6 +79,10 @@ arrays, change their layout, or modify them while MUMPS runs. The wrapper
 serializes individual calls and setters on one solver. Coordinate multi-step
 operations on a shared context yourself.
 
+With MPI, call `Context.set_matrix` and `Context.solve` on all ranks in the
+same order. If rank zero fails to register the matrix or prepare a dense or
+sparse right-hand side, every rank raises `ValueError` before entering MUMPS.
+
 ## Development
 
 ### Pixi
