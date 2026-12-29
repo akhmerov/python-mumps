@@ -289,9 +289,30 @@ def test_one_by_one(dtype):
     """
     ctx = Context()
     ctx.factor(sp.eye(1, dtype=dtype))
-    sol = ctx.solve(np.array([1], dtype=dtype))
+    for shape in [(1,), (1, 1)]:
+        sol = ctx.solve(np.ones(shape, dtype=dtype))
+        if ctx.myid == 0:
+            assert sol.shape == shape
+            assert_almost_equal(dtype, sol, np.ones(shape))
+
+
+@pytest.mark.parametrize("dtype", dtypes, ids=str)
+def test_leaving_the_context_keeps_the_solution(dtype):
+    """Test that the end of a ``with`` block does not solve once more."""
+    rhs = np.ones(3, dtype=dtype)
+    with Context() as ctx:
+        ctx.factor(2 * sp.eye(3, dtype=dtype))
+        sol = ctx.solve(rhs, overwrite_b=True)
     if ctx.myid == 0:
-        assert_almost_equal(dtype, sol, 1)
+        assert_almost_equal(dtype, sol, np.full(3, 0.5))
+    assert ctx.mumps_instance is None
+
+
+def test_context_without_matrix():
+    """Test that a ``with`` block does not need a matrix."""
+    with Context() as ctx:
+        pass
+    assert ctx.mumps_instance is None
 
 
 @pytest.mark.parametrize("dtype", dtypes, ids=str)

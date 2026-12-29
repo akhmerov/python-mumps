@@ -276,9 +276,7 @@ class Context:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        # Force MUMPS to deallocate memory
-        self.job = -2
-        self.call()
+        # Deallocating the instance makes MUMPS free its memory (job = -2).
         self.mumps_instance = None
         return False
 

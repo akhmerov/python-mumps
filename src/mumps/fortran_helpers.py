@@ -109,13 +109,9 @@ def assert_fortran_matvec(*arrays):
     """Check if the input ndarrays are all proper Fortran matrices
     or vectors."""
 
-    # This is a workaround for a bug in NumPy version < 2.0,
-    # where 1x1 matrices do not have the F_Contiguous flag set correctly.
     for arr in arrays:
         if arr.ndim not in (1, 2):
             raise ValueError("Input must be either a vector or a matrix.")
 
-        if not arr.flags["F_CONTIGUOUS"] or (
-            arr.ndim == 2 and arr.shape[0] == 1 and arr.shape[1] == 1
-        ):
+        if not arr.flags["F_CONTIGUOUS"]:
             raise ValueError("Input must be a Fortran ordered NumPy array")
